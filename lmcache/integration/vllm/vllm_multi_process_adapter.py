@@ -1814,6 +1814,16 @@ class LMCacheMPWorkerAdapter:
                 logger.exception("Failed to close displaced transfer context")
         return True
 
+        # Start pinging as soon as the registration succeeds. Deferring
+        # this to the first store/retrieve lets the server reap an
+        # idle-after-registration worker: without a PING the instance is
+        # never latched as ping-proven, so the reaper judges it against
+        # ``worker_registration_grace_seconds`` (default 3600 s) instead of
+        # the traffic-refreshed reap timeout, and drops the KV-cache
+        # context while the engine stays healthy -- and the recover
+        # callback never fires to re-register (no unhealthy->healthy edge).
+        self._ensure_heartbeat_started()
+
     def _ensure_heartbeat_started(self) -> None:
         """Start once, after readiness or on direct adapter users' first I/O.
 

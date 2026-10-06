@@ -1737,11 +1737,43 @@ class PrefetchController(StorageControllerInterface):
             failed_keys = _gather_keys(request.key_groups, failed)
 
             # Update L1 key status
+            unlocked_set = set()
             for row, keys in _gather_keys_by_row(request.key_groups, loaded):
                 if keys:
-                    l1_manager.finish_write_and_reserve_read(
+                    lock_results = l1_manager.finish_write_and_reserve_read(
                         keys, read_locks=row.num_kv_readers, tag=tag
                     )
+                    # A loaded key can still fail to acquire its read lock
+                    # (its buffer was evicted or force-deleted between the L2
+                    # write and this atomic transition). Such keys are NOT
+                    # read-locked, so they must be dropped from the hit set:
+                    # leaving their bits set would advertise them to the
+                    # retriever, whose unsafe_read then finds them gone
+                    # ("Failed to read prefetched object ... KEY_NOT_EXIST")
+                    # and fails the whole retrieve. Clearing the bits demotes
+                    # them to a normal miss (recomputed locally).
+                    unlocked_set.update(
+                        k
+                        for k in keys
+                        if lock_results.get(k, (None, None))[0]
+                        is not L1Error.SUCCESS
+                    )
+            if unlocked_set:
+                logger.warning(
+                    "Prefetch: %d/%d loaded keys failed read-lock "
+                    "acquisition (evicted mid-transition); dropping them "
+                    "from the hit set.",
+                    len(unlocked_set),
+                    len(loaded_keys),
+                )
+                for gi, group in enumerate(request.key_groups):
+                    row_bitmap = loaded[gi]
+                    for ci, key in enumerate(group.keys):
+                        if row_bitmap.test(ci) and key in unlocked_set:
+                            row_bitmap.clear(ci)
+                loaded_keys = [
+                    k for k in loaded_keys if k not in unlocked_set
+                ]
             # Loads count against the watermark until their reader is done.
             if loaded_keys:
                 l1_manager.track_prefetch_locked(loaded_keys)

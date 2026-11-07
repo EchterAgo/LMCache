@@ -64,6 +64,7 @@ from lmcache.integration.vllm.kv_cache_group_edits import (
 )
 from lmcache.integration.vllm.kv_cache_groups import (
     create_engine_group_infos_from_vllm,
+    get_group_offload_skipped,
     group_prefix_replay_tokens,
     group_specs,
     is_align_mode_mamba_group,
@@ -72,6 +73,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     is_windowed_group,
     tokens_per_group_block,
     vllm_mamba_cache_mode,
+    get_group_sliding_window,
 )
 from lmcache.integration.vllm.lazy_offload_manager import LazyOffloadManager
 from lmcache.integration.vllm.lmcache_mp_metadata import (
@@ -685,6 +687,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         group_tokens_per_block = get_group_tokens_per_block(
             vllm_config, kv_cache_config
         )
+        # Per engine group, whether vLLM's spec is a sliding-window one: those
+        # groups' out-of-window blocks never carry a prefix-cache hash, so the
+        # lazy-offload hash snapshot must skip them (see LazyOffloadManager).
+        self._group_sliding_window = get_group_sliding_window(kv_cache_config)
         self._prefix_replay_tokens = get_prefix_replay_tokens(kv_cache_config)
         # Windowed groups need a full-prompt hit reported as P - 1.
         self._full_hit_holds_back_last_token = kv_cache_config is not None and any(
@@ -1034,6 +1040,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     vllm_config.kv_transfer_config.kv_connector_extra_config,
                     self._group_tokens_per_block,
                     self.scheduler_adapter,
+                    group_sliding_window=self._group_sliding_window,
+                    # Same predicate the worker's registration filter uses:
+                    # a group skipped there must not be eviction-tracked
+                    # here (its blocks are never stored).
+                    group_offload_skipped=get_group_offload_skipped(
+                        kv_cache_config,
+                        lmcache_tokens_per_chunk,
+                        self._dcp_size,
+                    ),
                 )
 
     @property
@@ -2473,6 +2488,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             layout_hints=layout_hints,
             dcp_size=self._dcp_size,
             kv_tp_size=self._kv_tp_size,
+            # Let the conversion skip sliding-window groups whose geometry
+            # the server would reject (loud warning there), instead of
+            # crash-looping the engine on a failed registration.
+            lmcache_tokens_per_chunk=self.worker_adapter.lmcache_tokens_per_chunk,
         )
         self.worker_adapter.register_kv_caches(
             kv_caches,

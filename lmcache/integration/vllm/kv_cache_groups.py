@@ -322,6 +322,156 @@ def is_windowed_group(group: Any) -> bool:
     )
 
 
+def get_group_sliding_window(kv_cache_config: Any) -> list[bool]:
+    """Return whether each engine group is a sliding-window group.
+
+    vLLM's sliding-window manager never prefix-hashes the blocks a window
+    has moved past (they can never serve a hit), so their ``block_hash``
+    stays ``None`` forever and they are not watched for eviction; the
+    lazy-offload hash snapshot must treat them exactly like the null
+    placeholder blocks. Reads both the legacy ``kv_cache_spec`` form and
+    the manager-config form of an engine group; a missing group list
+    yields the empty list.
+    """
+    groups = (
+        getattr(kv_cache_config, "kv_cache_groups", ()) or ()
+        if kv_cache_config is not None
+        else ()
+    )
+    flags: list[bool] = []
+    for group in groups:
+        if _manager_config(group) is not None:
+            flags.append(bool(_manager_is(group, "SlidingWindowManager")))
+            continue
+        specs = list(group_specs(group))
+        flags.append(bool(specs) and all(_is_sliding_window_spec(spc) for spc in specs))
+    return flags
+
+
+#: Geometries already reported as skipped from offload, so the warning in
+#: :func:`get_group_offload_skipped` prints once per process and geometry
+#: rather than once per registration/re-registration.
+_warned_offload_skips: set[tuple[int, int, int, int]] = set()
+
+
+def _is_unrepresentable_swa_geometry(
+    sw_size_tokens: int,
+    tokens_per_block: int,
+    lmcache_tokens_per_chunk: int,
+) -> bool:
+    """Return whether a sliding-window group's geometry cannot be represented.
+
+    A sub-chunk sliding window (window smaller than one LMCache chunk) is
+    stored as the window-aligned tail of each chunk, which requires the
+    window to be a whole multiple of the group's ``tokens_per_block``; a
+    block larger than the window is the same failure (the remainder is the
+    window itself). A window at least as large as a chunk needs no
+    sub-chunking and stays representable. Mirrors the server-side check in
+    ``KVLayerGroupsManager._validate_block_chunk_size_config``
+    (lmcache/v1/common/kv_layer_groups.py), which raises on exactly this
+    geometry.
+
+    Args:
+        sw_size_tokens: The group's sliding window in tokens, ``-1`` when
+            the group is not sliding-window.
+        tokens_per_block: The group's logical tokens per paged chunk.
+        lmcache_tokens_per_chunk: The effective LMCache chunk size in tokens.
+
+    Returns:
+        ``True`` when the group cannot be offloaded.
+    """
+    return (
+        tokens_per_block > 0
+        and 0 < sw_size_tokens < lmcache_tokens_per_chunk
+        and sw_size_tokens % tokens_per_block != 0
+    )
+
+
+def _group_sw_size_tokens(group: Any) -> int:
+    """Return one vLLM engine group's cross-chunk window in tokens, ``-1`` if
+    none. Mirrors :func:`_resolve_per_layer_sw_sizes` at group level: the
+    sliding window for sliding-window specs, the one-block state window for
+    snapshotting Mamba/linear layers, ``-1`` otherwise. A group with mixed
+    values yields ``-1`` (the per-layer merge raises for it later anyway).
+    """
+    values: set[int] = set()
+    for spec in group_specs(group):
+        sw = group_sliding_window(group, spec)
+        if sw is None and _is_cachable_mamba(group, spec):
+            sw = spec.block_size
+        values.add(-1 if sw is None else int(sw))
+    if len(values) != 1:
+        return -1
+    return values.pop()
+
+
+def get_group_offload_skipped(
+    kv_cache_config: Any,
+    lmcache_tokens_per_chunk: int,
+    dcp_size: int = 1,
+) -> list[bool]:
+    """Return whether each vLLM engine group must be skipped from KV offload.
+
+    A sliding-window group whose sub-chunk window does not align to its
+    paged-chunk boundary cannot be represented by the transfer kernels (see
+    :func:`_is_unrepresentable_swa_geometry`). Failing the whole KV
+    registration for it would crash-loop the engine, so the group is
+    skipped instead: its KV is neither stored nor restored, degrading to
+    the reference behavior of deployments that never exposed the group to
+    the connector (offload of the full-attention groups only). Each skipped
+    geometry is reported once per process with a warning. Scratch groups
+    (span ``0``) never store and are not skipped here; they are excluded by
+    the scratch path.
+
+    Args:
+        kv_cache_config: vLLM's resolved ``KVCacheConfig``; ``None`` or no
+            groups yields the empty list.
+        lmcache_tokens_per_chunk: The effective LMCache chunk size in
+            tokens; ``0`` (unknown) skips nothing.
+        dcp_size: Decode context parallel size (scales attention spans).
+
+    Returns:
+        One flag per vLLM engine group, in engine-group order.
+    """
+    groups = (
+        getattr(kv_cache_config, "kv_cache_groups", ()) or ()
+        if kv_cache_config is not None
+        else ()
+    )
+    flags: list[bool] = []
+    for engine_group_id, group in enumerate(groups):
+        tokens_per_block = tokens_per_group_block(group, dcp_size)
+        sw_size_tokens = _group_sw_size_tokens(group)
+        skip = _is_unrepresentable_swa_geometry(
+            sw_size_tokens, tokens_per_block, lmcache_tokens_per_chunk
+        )
+        if skip:
+            signature = (
+                engine_group_id,
+                sw_size_tokens,
+                tokens_per_block,
+                lmcache_tokens_per_chunk,
+            )
+            if signature not in _warned_offload_skips:
+                _warned_offload_skips.add(signature)
+                logger.warning(
+                    "KV offload: engine group %d is a sliding-window group "
+                    "with window %d tokens and tokens_per_block %d; the "
+                    "sub-chunk window does not align to the group's paged "
+                    "chunks (LMCache chunk size %d), so its geometry cannot "
+                    "be represented. The group is SKIPPED from offload: its "
+                    "KV is neither stored nor restored, and vLLM recomputes "
+                    "those layers on a prefix hit (old-stack behavior). All "
+                    "other groups keep offloading normally.",
+                    engine_group_id,
+                    sw_size_tokens,
+                    tokens_per_block,
+                    lmcache_tokens_per_chunk,
+                )
+        flags.append(skip)
+    return flags
+
+
 def tokens_per_group_block(group: Any, dcp_size: int) -> int:
     """Return the global tokens one block id of the group covers (see
     :func:`get_tokens_per_block`)."""
@@ -526,6 +676,7 @@ def create_engine_group_infos_from_vllm(
     layout_hints: "LayoutHints | None" = None,
     dcp_size: int = 1,
     kv_tp_size: int = 1,
+    lmcache_tokens_per_chunk: int = 0,
 ) -> list[EngineGroupInfo]:
     """Build the LMCache engine group infos from vLLM metadata and registered tensors.
 
@@ -551,6 +702,14 @@ def create_engine_group_infos_from_vllm(
             an MLA spec that leaves it unset) is tagged
             ``EngineGroupInfo.tp_replicas = kv_tp_size`` and
             ``dcp_shards = dcp_size``; every other group stays ``(1, 1)``.
+        lmcache_tokens_per_chunk: The effective LMCache chunk size in tokens.
+            A sliding-window group whose sub-chunk window does not align to
+            its paged chunks cannot be represented (see
+            :func:`get_group_offload_skipped`); with a positive chunk size
+            such a group is SKIPPED from offload -- its layers are excluded
+            like scratch groups and a warning is logged -- instead of making
+            the server reject the whole registration. ``0`` (unknown) keeps
+            every group and lets the server-side check report the geometry.
 
     Note:
         Under DCP each attention group's ``tokens_per_block`` is scaled by
@@ -563,6 +722,10 @@ def create_engine_group_infos_from_vllm(
     Returns:
         The list of ``EngineGroupInfo`` in protocol order, i.e. the LMCache group
         order used by store/retrieve block IDs.
+
+    Raises:
+        ValueError: If ``lmcache_tokens_per_chunk`` is positive and every
+            cacheable group would be skipped, leaving nothing to offload.
     """
     # First Party
     from lmcache.v1.common.custom_types import EngineType
@@ -617,6 +780,7 @@ def create_engine_group_infos_from_vllm(
     per_layer_sw_size = [-1] * num_layers
     per_layer_recurrent = [False] * num_layers
     per_layer_tp_replicated = [False] * num_layers
+    offload_skipped: list[bool] = []
     if vllm_groups:
         per_layer_group_idx = [EXCLUDED_ENGINE_GROUP] * num_layers
         for engine_group_id, group in enumerate(vllm_groups):
@@ -640,6 +804,23 @@ def create_engine_group_infos_from_vllm(
         per_layer_tp_replicated = _resolve_per_layer_tp_replicated(
             vllm_groups, layer_to_idx, num_layers
         )
+        # Unrepresentable sliding-window geometry (e.g. window 2048 with
+        # tokens_per_block 3648 forced by another group's alignment): the
+        # server would reject the whole registration, so drop the group
+        # from the infos here -- its layers join the scratch/sharing path's
+        # EXCLUDED_ENGINE_GROUP set and are never registered, hashed, or
+        # transferred. The scheduler side derives the same mask (see
+        # get_group_offload_skipped) to keep the lazy-offload snapshot from
+        # eviction-tracking blocks of a group that never stores.
+        offload_skipped = get_group_offload_skipped(
+            kv_cache_config, lmcache_tokens_per_chunk, dcp_size
+        )
+        for engine_group_id, skip in enumerate(offload_skipped):
+            if not skip:
+                continue
+            for name in vllm_groups[engine_group_id].layer_names:
+                if name in layer_to_idx:
+                    per_layer_group_idx[layer_to_idx[name]] = EXCLUDED_ENGINE_GROUP
 
     # Aux pools form synthetic engine groups after the vLLM groups (an
     # unassigned marker layer would fall to EXCLUDED_ENGINE_GROUP and never
@@ -696,5 +877,14 @@ def create_engine_group_infos_from_vllm(
                 # DCP splits a replicated group's tokens across its replicas.
                 dcp_shards=dcp_size if replicated else 1,
             )
+        )
+    if any(offload_skipped) and not infos:
+        # An empty info list means "single non-hybrid group" downstream, so
+        # skipping every group would silently re-register the skipped layers
+        # as one full-attention group with wrong block ids. Fail loudly.
+        raise ValueError(
+            "every cacheable KV cache group has unrepresentable "
+            "sliding-window geometry (sub-chunk window not aligned to "
+            "tokens_per_block); LMCache has nothing to offload"
         )
     return infos

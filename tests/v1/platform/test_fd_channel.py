@@ -5,6 +5,7 @@
 from collections.abc import Iterator
 from pathlib import Path
 import os
+import resource
 import select
 import socket
 import stat
@@ -123,6 +124,37 @@ def test_close_drops_pending_fds_and_unlinks_the_socket(
     assert not os.path.exists(path)
     with pytest.raises(ConnectionError, match="fd channel"):
         FdChannelClient(path, timeout=1)
+
+
+@requires_fd_channel
+def test_server_holds_more_fds_than_the_soft_open_file_limit(
+    tmp_path: Path, pipe: tuple[int, int]
+) -> None:
+    """All workers' fds are pending at once, so the server lifts the soft
+    RLIMIT_NOFILE to the hard limit; at the soft limit the kernel truncates
+    the SCM_RIGHTS message and the delivery fails."""
+    _, write_fd = pipe
+    num_fds = 64
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    low = max(int(fd) for fd in os.listdir("/proc/self/fd")) + num_fds // 2
+    if hard != resource.RLIM_INFINITY and hard < low + num_fds:
+        pytest.skip("hard RLIMIT_NOFILE too low")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (low, hard))
+    try:
+        channel = FdChannelServer(str(tmp_path / "fd.sock"))
+        try:
+            assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] > low
+            with FdChannelClient(channel.path, timeout=10) as client:
+                export_ids = [uuid.uuid4().bytes for _ in range(num_fds)]
+                for export_id in export_ids:
+                    client.send(export_id, write_fd)
+                for export_id in export_ids:
+                    os.close(channel.take(export_id))
+        finally:
+            channel.close()
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        os.close(write_fd)
 
 
 @requires_fd_channel

@@ -39,6 +39,8 @@ logger = init_logger(__name__)
 _FD_CHANNEL_DIR = "/dev/shm"
 _EXPORT_ID_BYTES = 16
 _ACK = b"\x01"
+# Soft RLIMIT_NOFILE to request when the hard limit is unlimited.
+_FALLBACK_FD_LIMIT = 1 << 16
 
 
 def _remove_stale_socket(path: str) -> None:
@@ -61,6 +63,34 @@ def _remove_stale_socket(path: str) -> None:
     finally:
         probe.close()
     raise OSError(errno.EADDRINUSE, f"another process serves the fd channel {path}")
+
+
+def _raise_fd_limit() -> None:
+    """Raise this process's soft ``RLIMIT_NOFILE`` to its hard limit.
+
+    Every worker delivers all its fds before its registration claims them,
+    so the server holds ``workers x KV cache tensors`` fds at once (1000 for
+    8 ranks of 125 layers). Past the limit the kernel truncates the
+    ``SCM_RIGHTS`` message and the registration fails; the usual soft limit
+    is 1024.
+    """
+    # Standard
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = _FALLBACK_FD_LIMIT if hard == resource.RLIM_INFINITY else hard
+    if soft == resource.RLIM_INFINITY or soft >= target:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (OSError, ValueError):
+        logger.warning(
+            "Cannot raise the open-file limit from %d to %d; registering more "
+            "KV cache fds than that at once will fail",
+            soft,
+            target,
+            exc_info=True,
+        )
 
 
 class FdChannelServer:
@@ -89,6 +119,7 @@ class FdChannelServer:
         self._closed = False
 
         _remove_stale_socket(path)
+        _raise_fd_limit()
         self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
             self._listener.bind(path)
@@ -229,10 +260,14 @@ class FdChannelServer:
                 os.close(fd)
             logger.warning(
                 "Dropping fd channel connection after a malformed message "
-                "(%d payload bytes, %d fds, flags 0x%x)",
+                "(%d payload bytes, %d fds, flags 0x%x)%s",
                 len(export_id),
                 len(fds),
                 flags,
+                "; the fd was truncated: this process is likely at its "
+                "open-file limit (ulimit -n)"
+                if flags & socket.MSG_CTRUNC
+                else "",
             )
             return False
         with self._lock:

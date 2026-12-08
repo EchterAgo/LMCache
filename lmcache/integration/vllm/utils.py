@@ -74,7 +74,7 @@ def vllm_kv_cache_dtype_str(vllm_config: "VllmConfig | None" = None) -> str:
         return ""
 
     # First Party
-    from lmcache.utils import TORCH_DTYPE_TO_STR_DTYPE
+    from lmcache.v1.distributed.utils import TORCH_DTYPE_TO_STR_DTYPE
 
     name = TORCH_DTYPE_TO_STR_DTYPE.get(kv_dtype)
     if name is None:

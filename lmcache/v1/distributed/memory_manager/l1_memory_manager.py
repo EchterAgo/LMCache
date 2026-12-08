@@ -10,7 +10,7 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.config import L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
-from lmcache.utils import get_size_bytes
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.memory_allocators.lazy_memory_allocator import (
     LazyMemoryAllocator,
     mlock_on_fault,

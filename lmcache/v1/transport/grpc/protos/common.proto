@@ -37,6 +37,9 @@ message IpcCacheServerKey {
   reserved "num_kv_readers";
   // Client-computed chunk hashes of [0, end), sent instead of token_bytes.
   bytes chunk_hashes = 11;
+  // KV cache dtype tag (see lmcache.v1.common.custom_types.IPCCacheServerKey);
+  // part of the object-key identity since the kv_dtype re-port.
+  string kv_dtype = 12;
 }
 
 // Store / Retrieve and CacheBlend retrieve share this reply shape.

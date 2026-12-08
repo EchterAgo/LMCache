@@ -713,3 +713,42 @@ def test_get_chunk_size(
     chunk_size = client.get_chunk_size().result(timeout=DEFAULT_TIMEOUT)
 
     assert chunk_size == CHUNK_SIZE, f"Chunk size should be {CHUNK_SIZE}"
+
+
+def test_store_and_lookup_kv_dtype_tagged(
+    client: RequestClient,
+    client_context: ClientContext,
+    registered_instance: int,
+):
+    """A kv_dtype-tagged store must be found by the scheduler-side lookup.
+
+    Regression guard: the lookup path copies the store key through
+    ``no_worker_id_version``, which once dropped ``kv_dtype``. Every LOOKUP
+    then queried untagged object keys while STOREs were tagged, so the hit
+    rate pinned at 0. This drives the real protocol: tagged store, tagged
+    lookup (worker id stripped server-side by the lookup helper), hits > 0;
+    an untagged lookup of the same tokens must still miss, proving the tag
+    is an identity dimension rather than an ignored attribute.
+    """
+    import dataclasses
+
+    num_keys = 3
+    keys = [
+        dataclasses.replace(create_cache_key(i + 80000), kv_dtype="bfloat16")
+        for i in range(num_keys)
+    ]
+    gpu_block_ids = list(range(0, 16 * num_keys))
+    event_handle = _recorded_event_handle()
+
+    store_keys(client, keys, registered_instance, gpu_block_ids, event_handle)
+
+    # lookup_all strips the worker id exactly like the scheduler adapter;
+    # before the fix this returned 0 even though every chunk was stored.
+    assert lookup_all(client, keys) == num_keys, (
+        "Tagged chunks must be found by a tagged, worker-less lookup"
+    )
+
+    untagged = [dataclasses.replace(k, kv_dtype="") for k in keys]
+    assert lookup_all(client, untagged) == 0, (
+        "An untagged lookup must not serve kv_dtype-tagged objects"
+    )

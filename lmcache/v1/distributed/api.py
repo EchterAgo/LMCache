@@ -29,6 +29,11 @@ _OBJECT_KEY_HASH_ATTR = "_hash_value"
 """Instance attribute holding an ``ObjectKey``'s hash once computed."""
 
 CHUNK_SIZE_TAG = "chunk_size"
+
+KV_DTYPE_TAG = "kv_dtype"
+"""Internal identity tag holding the KV-cache element dtype the
+object's bytes were serialized in; set from
+:attr:`IPCCacheServerKey.kv_dtype` on every server-side key."""
 """Identity tag containing an object's effective full chunk size."""
 
 FetchingPolicy = Literal["prefix", "full", "whole_chunk"]
@@ -222,9 +227,9 @@ def get_request_tags(
         if not isinstance(value, str):
             raise ValueError("tags require non-empty string names and string values")
         tag_name = name.removeprefix("lmcache.tag.")
-        if tag_name == CHUNK_SIZE_TAG:
+        if tag_name in (CHUNK_SIZE_TAG, KV_DTYPE_TAG):
             raise ValueError(
-                f"lmcache.tag.{CHUNK_SIZE_TAG} is reserved for internal use"
+                f"lmcache.tag.{tag_name} is reserved for internal use"
             )
         tags[tag_name] = value
     validate_identity_tags(tags)
@@ -234,9 +239,18 @@ def get_request_tags(
 def _get_object_identity_tags(
     request_configs: Mapping[str, object] | None,
     chunk_size: int | None,
+    kv_dtype: str = "",
 ) -> Mapping[str, str]:
-    """Return request tags plus the internal unfull-chunk namespace."""
+    """Return request tags plus the internal unfull-chunk namespace.
+
+    ``kv_dtype`` (the KV-cache element dtype the bytes are serialized in,
+    carried on :attr:`IPCCacheServerKey.kv_dtype`) is an identity
+    dimension: a ``--kv-cache-dtype`` switch must never resume stale-layout
+    objects, so a non-empty dtype becomes the internal ``kv_dtype`` tag.
+    """
     tags = get_request_tags(request_configs)
+    if kv_dtype:
+        tags = freeze_dict({**tags, KV_DTYPE_TAG: kv_dtype}, sort_keys=True)
     if chunk_size is None:
         return tags
     return freeze_dict({**tags, CHUNK_SIZE_TAG: str(chunk_size)}, sort_keys=True)
@@ -952,7 +966,9 @@ def ipc_key_to_object_keys(
     extra_attributes = (
         ipc_key.request_configs if ipc_key.request_configs is not None else {}
     )
-    tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
+    tags = _get_object_identity_tags(
+        ipc_key.request_configs, chunk_size, ipc_key.kv_dtype
+    )
 
     return [
         [
@@ -1022,7 +1038,9 @@ def ipc_key_to_grouped_object_keys(
         ``ipc_key.request_configs`` through ``extra_attributes`` when request
         configs are present.
     """
-    tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
+    tags = _get_object_identity_tags(
+        ipc_key.request_configs, chunk_size, ipc_key.kv_dtype
+    )
     extra_attributes = (
         ipc_key.request_configs if ipc_key.request_configs is not None else {}
     )

@@ -102,6 +102,15 @@ class IPCCacheServerKey:
     # instead of token_bytes. Defaulted, so payloads without it decode to b"".
     chunk_hashes: bytes = b""
 
+    # === KV-cache element dtype (part of cache identity) ===
+    # The dtype string the stored KV bytes are serialized in (e.g.
+    # "bfloat16", "fp8_e4m3fn"). The same token content under a different
+    # --kv-cache-dtype must never serve a stale-layout object; the server
+    # folds this into the ObjectKey identity tags. Defaults to "" so
+    # payloads from pre-kv_dtype clients decode (msgspec maps by field
+    # name) and their keys stay untagged.
+    kv_dtype: str = ""
+
     # Duplicated from ObjectKey — cannot import ObjectKey here due to
     # circular dependency (api.py imports IPCCacheServerKey).
     _SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
@@ -129,6 +138,18 @@ class IPCCacheServerKey:
             raise ValueError(
                 f"cache_salt exceeds max length {self._SALT_MAX_LEN} "
                 f"(got {len(self.cache_salt)})"
+            )
+
+        bad_dtype = self._SALT_FORBIDDEN_CHARS.intersection(self.kv_dtype)
+        if bad_dtype:
+            raise ValueError(
+                f"kv_dtype must not contain {bad_dtype!r} "
+                f"(got {self.kv_dtype!r})"
+            )
+        if len(self.kv_dtype) > self._SALT_MAX_LEN:
+            raise ValueError(
+                f"kv_dtype exceeds max length {self._SALT_MAX_LEN} "
+                f"(got {len(self.kv_dtype)})"
             )
 
     @classmethod
@@ -276,6 +297,7 @@ class IPCCacheServerKey:
             cache_salt=self.cache_salt,
             request_configs=self.request_configs,
             chunk_hashes=self.chunk_hashes,
+            kv_dtype=self.kv_dtype,
         )
 
     def has_unfull_chunk(self, chunk_size: int) -> bool:

@@ -89,6 +89,8 @@ from lmcache.integration.vllm.mp_server_launcher import (
     is_mp_server_autostart_enabled,
 )
 from lmcache.integration.vllm.utils import (
+    mla_only,
+    vllm_kv_cache_dtype_str,
     vllm_layout_hints,
 )
 from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
@@ -697,6 +699,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # Identity tag sent with every request; empty when the engine pinned no
         # revision, so unpinned engines keep their existing cache namespace.
         self._revision_tag = _revision_cache_token(vllm_config) or ""
+        # Canonical KV-cache dtype string, part of every object key so a
+        # --kv-cache-dtype switch cannot serve a stale-layout object.
+        cache_kv_dtype = vllm_kv_cache_dtype_str(vllm_config)
 
         assert vllm_config.kv_transfer_config is not None
         self._can_store = vllm_config.kv_transfer_config.is_kv_producer
@@ -900,6 +905,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 extra_config=vllm_config.kv_transfer_config.kv_connector_extra_config,
                 required_chunk_alignment=scheduler_block_size,
                 enable_kv_events=self._enable_kv_events,
+                kv_dtype=cache_kv_dtype,
             )
             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}
             # Scheduler-thread-only references, removed on finish or shutdown.
@@ -937,6 +943,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 parallel_strategy=parallel_strategy,
                 extra_config=_worker_extra_config(vllm_config),
                 required_chunk_alignment=scheduler_block_size,
+                kv_dtype=cache_kv_dtype,
             )
             # Requests whose blocks vLLM keeps until they are in finished_sending.
             self._delay_free_req_ids = set()

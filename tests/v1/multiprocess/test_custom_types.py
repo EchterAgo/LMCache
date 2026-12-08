@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+import dataclasses
 import subprocess
 import sys
 import textwrap
@@ -155,3 +156,35 @@ def test_common_custom_types_loads_no_endpoint_or_platform_modules():
         """
     )
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_no_worker_id_version_preserves_identity_fields():
+    """no_worker_id_version must copy every field except worker_id.
+
+    Regression guard: the builder lists fields by hand, and when d022f7838
+    added ``kv_dtype`` it was not extended -- every scheduler-side lookup
+    then queried untagged object keys while stores registered tagged ones,
+    pinning external hit rates at 0. Deriving the expectation from the
+    dataclass fields catches any future identity field dropped the same way.
+    """
+    key = IPCCacheServerKey(
+        model_name="m",
+        world_size=2,
+        worker_id=1,
+        token_bytes=b"",
+        start=1920,
+        end=3840,
+        request_id="r",
+        cache_salt="salt",
+        request_configs={"a": 1},
+        chunk_hashes=b"\x01" * 32,
+        kv_dtype="bfloat16",
+    )
+    derived = key.no_worker_id_version()
+    assert derived.worker_id is None
+    for field in dataclasses.fields(IPCCacheServerKey):
+        if field.name == "worker_id":
+            continue
+        assert getattr(derived, field.name) == getattr(key, field.name), (
+            f"no_worker_id_version dropped {field.name}"
+        )

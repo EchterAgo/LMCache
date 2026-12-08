@@ -91,7 +91,6 @@ from lmcache.integration.vllm.mp_server_launcher import (
     is_mp_server_autostart_enabled,
 )
 from lmcache.integration.vllm.utils import (
-    mla_only,
     vllm_kv_cache_dtype_str,
     vllm_layout_hints,
 )

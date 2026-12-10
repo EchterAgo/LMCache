@@ -32,6 +32,10 @@ class FakeBlock:
     block_id: int
     block_hash: bytes | None = None
     ref_cnt: int = 1
+    #: Mirrors vLLM's ``KVCacheBlock.is_null``: every fake here is a real
+    #: (hashable, evictable) block; vLLM's null placeholder (id 0) has no
+    #: fake counterpart and the suites that need it use ``make_real_pool``.
+    is_null: bool = False
     pool: "FakeBlockPool | None" = None
     _next: "FakeBlock | None" = field(default=None, repr=False)
 
